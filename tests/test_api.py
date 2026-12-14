@@ -420,7 +420,9 @@ class TestHealthChecks(ApiTest):
         r = self.c.post("/api/v1/servers/check-all", headers=AUTH)
         self.assertEqual(r.status_code, 202)
         self.assertGreaterEqual(r.json()["checked"], 1)
-        self.assertEqual(store.get_server("ca_on")["status"], "checking")
+        # 啟用的那台被檢查了:可能還在連(checking),也可能已經連完失敗(error)——
+        # 背景連 127.0.0.1:1 在 Linux 上快到回應之後、讀狀態之前就結束,只要求它不再是 unknown
+        self.assertIn(store.get_server("ca_on")["status"], ("checking", "error"))
         self.assertEqual(store.get_server("ca_off")["status"], "unknown")   # 停用的沒被檢查
 
     def test_create_returns_checking(self):
