@@ -285,12 +285,8 @@ private struct ServersView: View {
                 .buttonStyle(.borderedProminent)
             }
 
-            // 有事才浮上來,而且直接帶修復動作
-            ForEach(troubled) { s in
-                AlertLine(text: "\(s.name) 連不上:\(s.statusDetail)",
-                          actionTitle: "重新檢查", action: { check(s) })
-            }
-
+            // 連不上的那一列自己就是紅的、寫原因、帶「編輯」「重新檢查」;上面不再多一條同樣內容的橫幅。
+            // 列表長到那一列捲出畫面時,底部的狀態列還寫著幾台連不上。
             if state.servers.isEmpty {
                 EmptyState(icon: "server.rack", title: "還沒有下游",
                            hint: "加一台 MCP server,它的工具就會透過 Hub 一起曝露給 Claude。也可以從設定匯入現有的 Claude 設定。",
@@ -307,6 +303,9 @@ private struct ServersView: View {
 
             StatusBar {
                 Text(summary())
+                if !troubled.isEmpty {
+                    Text("\(troubled.count) 台連不上").foregroundStyle(Palette.down)
+                }
                 Spacer()
                 if let lastChecked { Text("最後檢查 \(lastChecked)") }
             }
