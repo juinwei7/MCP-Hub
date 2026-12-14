@@ -65,11 +65,11 @@ public sealed class TrayIcon : IDisposable
     // 代價:氣球提示上沒辦法放「核准 / 拒絕」按鈕,只能點開視窗處理。
     // 那是這條路的上限,不是疏漏。
 
-    private readonly NotificationGate _gate = new();
-
+    // 判斷規則在 AppState.Notifications:使用者自己按的連線要在送出的當下就先確認掉,
+    // 那是 AppState 的事,系統匣只負責把該送的送出去。
     private void Notify()
     {
-        foreach (var item in _gate.Evaluate(_state.Actions, _state.Servers))
+        foreach (var item in _state.Notifications.Evaluate(_state.Actions, _state.Servers))
         {
             // 需要決定的用警告圖示,純告知的用資訊圖示 —— 顏色在這裡
             // 是唯一能表達「這件事要你動手」的手段
@@ -222,7 +222,10 @@ public sealed class TrayIcon : IDisposable
 
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(Item("開啟主視窗", _showWindow));
-            menu.Items.Add(Item("全部重新檢查", () => _ = _state.CheckAllAsync()));
+            var checkAll = Item(_state.CheckingAll ? "檢查中…" : "全部檢查",
+                                () => _ = _state.CheckAllAsync());
+            checkAll.Enabled = !_state.CheckingAll && _state.Servers.Any(s => s.Enabled);
+            menu.Items.Add(checkAll);
             menu.Items.Add(Item("複製接入 Claude 的指令", CopyClaudeCommand));
         }
         else if (_state.Backend == BackendSupervisor.State.Failed)
@@ -251,12 +254,14 @@ public sealed class TrayIcon : IDisposable
 
     private WinForms.ToolStripMenuItem ServerItem(HubClient.Server s)
     {
-        var mark = !s.Enabled ? "○" : s.IsHealthy ? "●" : s.IsErrored ? "▲" : "○";
+        var mark = !s.Enabled ? "○" : s.IsChecking ? "◌" : s.IsHealthy ? "●" : s.IsErrored ? "▲" : "○";
         var item = new WinForms.ToolStripMenuItem($"{mark}  {s.Name}")
         {
             Checked = s.Enabled,
             CheckOnClick = false,
-            ToolTipText = s.IsErrored && s.StatusDetail.Length > 0 ? s.StatusDetail : null,
+            // 連不上的寫原因,連線中的寫它在做什麼(「連線中…」「抓工具中…」)
+            ToolTipText = (s.IsErrored || s.IsChecking) && s.StatusDetail.Length > 0
+                ? s.StatusDetail : null,
         };
         item.Click += (_, _) => _ = _state.SetServerEnabledAsync(s.Slug, !s.Enabled);
         return item;

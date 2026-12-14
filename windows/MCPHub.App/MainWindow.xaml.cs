@@ -1,6 +1,11 @@
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using MCPHub.App.Controls;
 using MCPHub.Core;
 
@@ -77,9 +82,11 @@ public partial class MainWindow : Window
                 Text = Label(s),
                 FontFamily = (FontFamily)FindResource("UiFont"),
                 FontSize = 13,
-                Foreground = Ui.Brush(this, "Ink"),
                 VerticalAlignment = VerticalAlignment.Center,
             };
+            // 側邊欄只建一次:用固定的筆刷的話,系統從深色切到淺色後字還是深色那組的近白色,
+            // 在淺色底上幾乎看不見。資源參照才會跟著主題換。
+            label.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
             var count = new TextBlock
             {
                 Style = Ui.Style(this, "MonoNumber"),
@@ -112,35 +119,84 @@ public partial class MainWindow : Window
 
     private void OnDismissError(object sender, RoutedEventArgs e) => _state.ClearError();
 
+    private void OnToastClicked(object sender, MouseButtonEventArgs e) => _state.DismissToast();
+
     // ── 重畫 ──────────────────────────────────────────────
+
+    // ── 右邊的面板 ────────────────────────────────────────
+    //
+    // 畫面是整個重建的,而現在一有事件就重新整理(全部檢查會一口氣來好幾個)。
+    // 右邊的編輯器跟著重建的話,打到一半的字、游標、焦點全部不見 —— 去瀏覽器複製
+    // token 回來,剛填的網址已經被洗掉了。所以右邊顯示的還是同一個東西時,整塊留著。
+
+    /// <summary>右邊面板現在顯示的是什麼(「server:」= 新增下游、「server:abc」= 編輯 abc…)。</summary>
+    private string? _detailKey;
+    private bool _detailClaimed;
+
+    /// <summary>
+    /// 這一頁要用右邊的面板顯示 key。回傳 true 代表它本來就在顯示 key,整塊留著 ——
+    /// 呼叫端不用再畫一次。keep = false 時一律重建。
+    /// </summary>
+    private bool ClaimDetail(string key, bool keep = true)
+    {
+        _detailClaimed = true;
+        if (keep && _detailKey == key && Detail.Children.Count > 0) return true;
+        Detail.Children.Clear();
+        _detailKey = key;
+        return false;
+    }
+
+    /// <summary>
+    /// 使用者正在右邊的某個輸入框裡打字(焦點在那裡,視窗切到背景也算)。
+    /// 給內容會跟著資料變的面板(設定)用:沒在打字就照常重建,資料才會更新。
+    /// </summary>
+    private bool TypingInDetail()
+    {
+        if (FocusManager.GetFocusedElement(this) is not DependencyObject focused) return false;
+        if (focused is not (TextBoxBase or PasswordBox)) return false;
+        for (DependencyObject? d = focused; d is not null;
+             d = VisualTreeHelper.GetParent(d) ?? LogicalTreeHelper.GetParent(d))
+        {
+            if (ReferenceEquals(d, Detail)) return true;
+        }
+        return false;
+    }
 
     private void Refresh()
     {
         if (!_ready) return;
         RefreshChrome();
         Rows.Children.Clear();
-        Detail.Children.Clear();
         PageActions.Children.Clear();
         ShowDetail(false);
         PageTitle.Text = Label(_section);
         FooterText.Text = "";
+        _detailClaimed = false;
 
         if (_state.Backend != BackendSupervisor.State.Ready)
         {
             PageTitle.Text = "後端";
             Rows.Children.Add(BackendNotReady());
-            return;
+        }
+        else
+        {
+            switch (_section)
+            {
+                case Section.Servers: BuildServers(); break;
+                case Section.Tools: BuildTools(); break;
+                case Section.Logs: BuildLogs(); break;
+                case Section.Actions: BuildActions(); break;
+                case Section.Custom: BuildCustom(); break;
+                case Section.Composite: BuildComposite(); break;
+                default: BuildSettings(); break;
+            }
         }
 
-        switch (_section)
+        // 這一輪沒有人要右邊的面板:收掉
+        if (!_detailClaimed)
         {
-            case Section.Servers: BuildServers(); break;
-            case Section.Tools: BuildTools(); break;
-            case Section.Logs: BuildLogs(); break;
-            case Section.Actions: BuildActions(); break;
-            case Section.Custom: BuildCustom(); break;
-            case Section.Composite: BuildComposite(); break;
-            default: BuildSettings(); break;
+            Detail.Children.Clear();
+            _detailKey = null;
         }
 
         // 清單是空的、而右邊正開著編輯器時,左邊那一欄就只是一塊佔著寬度的空白。
@@ -192,6 +248,73 @@ public partial class MainWindow : Window
         ErrorAlert.Text = _state.LastError ?? "";
         ErrorAlert.Visibility = _state.LastError is null
             ? Visibility.Collapsed : Visibility.Visible;
+
+        UpdateToast();
+    }
+
+    // ── 底部提示 ──────────────────────────────────────────
+
+    private Guid? _toastShown;
+    private static readonly Duration ToastFade = TimeSpan.FromMilliseconds(180);
+
+    private void UpdateToast()
+    {
+        var toast = _state.Toast;
+        if (toast?.Id == _toastShown) return;
+        _toastShown = toast?.Id;
+        // 系統設定關掉了動畫效果就直接出現、直接消失
+        var animate = SystemParameters.ClientAreaAnimation;
+
+        if (toast is null)
+        {
+            if (!animate || ToastHost.Visibility != Visibility.Visible)
+            {
+                ToastHost.Visibility = Visibility.Collapsed;
+                return;
+            }
+            var fade = new DoubleAnimation(0, ToastFade);
+            fade.Completed += (_, _) =>
+            {
+                if (_state.Toast is null) ToastHost.Visibility = Visibility.Collapsed;
+            };
+            ToastHost.BeginAnimation(OpacityProperty, fade);
+            return;
+        }
+
+        ToastText.Text = toast.Text;
+        // Segoe Fluent Icons:E73E 打勾(做完了)、E8A7 開到別的視窗(接下來在瀏覽器)
+        ToastGlyph.Text = toast.Kind == ToastKind.Done ? "\uE73E" : "\uE8A7";
+        ToastHost.Visibility = Visibility.Visible;
+        if (animate)
+        {
+            ToastHost.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, ToastFade));
+            ToastShift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(8, 0, ToastFade)
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            });
+        }
+        else
+        {
+            ToastHost.BeginAnimation(OpacityProperty, null);
+            ToastHost.Opacity = 1;
+        }
+
+        // 提示幾秒就消失,看不到畫面的人來不及去找它 —— 請螢幕報讀直接唸出來
+        if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+        {
+            UIElementAutomationPeer.CreatePeerForElement(ToastText)
+                ?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        }
+    }
+
+    /// <summary>底部狀態列。alert 是要人注意的那一段(「2 台連不上」),紅字接在後面。</summary>
+    private void SetFooter(string text, string? alert = null)
+    {
+        FooterText.Inlines.Clear();
+        FooterText.Inlines.Add(new Run(text));
+        if (alert is null) return;
+        FooterText.Inlines.Add(new Run("\u2003"));
+        FooterText.Inlines.Add(new Run(alert) { Foreground = Ui.Brush(this, "Down") });
     }
 
     private void Count(Section s, int? value, bool attention = false)

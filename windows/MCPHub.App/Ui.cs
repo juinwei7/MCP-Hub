@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using Rectangle = System.Windows.Shapes.Rectangle;
@@ -53,6 +54,10 @@ internal static class Ui
         return box;
     }
 
+    /// <summary>金鑰。字變成圓點,Ctrl+V 照樣貼得進來。</summary>
+    public static PasswordBox Password(FrameworkElement host) =>
+        new() { Style = Style(host, "HubPasswordBox") };
+
     /// <summary>JSON 之類的多行內容。等寬,因為那是機器格式。</summary>
     public static TextBox Code(FrameworkElement host, string value, double height = 90)
     {
@@ -85,7 +90,11 @@ internal static class Ui
             Style = Style(host, "HubSwitch"),
             IsChecked = on,
         };
-        t.Click += (_, _) => changed(t.IsChecked == true);
+        // 接 Checked / Unchecked 而不是 Click:螢幕報讀(UI Automation 的 Toggle)切換開關時
+        // 只會改 IsChecked、不會觸發 Click —— 接 Click 的話,開關在畫面上翻過去了,卻什麼都沒做。
+        // 起始值在掛上之前就設好,建畫面時不會誤觸。
+        t.Checked += (_, _) => changed(true);
+        t.Unchecked += (_, _) => changed(false);
         return t;
     }
 
@@ -108,6 +117,24 @@ internal static class Ui
         return b;
     }
 
+    /// <summary>
+    /// 按鈕左邊在進行中時放一個小轉圈。回傳裝著兩者的容器;轉圈的顯示由 set 控制。
+    /// 不放進按鈕裡:按鈕的字已經寫了「…中」,轉圈只是讓人看得出它沒有當掉。
+    /// </summary>
+    public static StackPanel WithSpinner(Button button, out Action<bool> setBusy)
+    {
+        var spinner = new Controls.Spinner(14)
+        {
+            Margin = new Thickness(8, 0, 0, 0),
+            Visibility = Visibility.Collapsed,
+        };
+        var panel = new StackPanel { Orientation = Orientation.Horizontal };
+        panel.Children.Add(spinner);
+        panel.Children.Add(button);
+        setBusy = busy => spinner.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        return panel;
+    }
+
     // ── 版面 ──────────────────────────────────────────────
 
     public static StackPanel Row(params UIElement[] children)
@@ -121,7 +148,20 @@ internal static class Ui
     public static StackPanel Field(FrameworkElement host, string label, UIElement control,
                                    string hint = "")
     {
+        // 同一個輸入框可能被放進新的欄位(編輯器切換連線方式、授權時重排欄位,輸入框沿用
+        // 才不會丟掉已經填的字)。它還掛在上一次的欄位容器上的話,WPF 會丟
+        // InvalidOperationException(「已經是另一個項目的子項目」)—— 而那發生在
+        // SelectionChanged 裡,沒人接住,整個 app 直接結束。所以先拿下來。
+        if (control is FrameworkElement { Parent: Panel previous })
+        {
+            previous.Children.Remove(control);
+        }
         var p = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
+        // 標籤是另一個 TextBlock,螢幕報讀不知道它屬於哪個輸入框 —— 直接把名字掛在輸入框上
+        if (string.IsNullOrEmpty(AutomationProperties.GetName(control)))
+        {
+            AutomationProperties.SetName(control, label);
+        }
         p.Children.Add(new TextBlock
         {
             Text = label,

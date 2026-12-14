@@ -125,8 +125,9 @@ server 都原樣保留。Codex 的 TOML 是用文字層級增修的,不是整份
 | Skill 調適與匯出 | ● | ○ |
 | 系統通知 | 需簽章 | ○ |
 
-> Windows app **還沒有人在真的 Windows 桌面上完整操作過一輪** —— 邏輯有單元測試
-> (含 Job Object 的實機驗證),但版面與互動只經過編譯器與型別檢查。
+> Windows app 的「下游」頁在 Windows 11(ARM64)上實際操作過一輪:新增、編輯、檢查、
+> 全部檢查、刪除、開關、貼上 token、淺色 / 深色。其他頁(工具、記錄、自訂 / 複合工具、設定)
+> 的互動還只經過編譯器與型別檢查,邏輯有單元測試(含 Job Object 的實機驗證)。
 > 遇到問題請附上 `%LOCALAPPDATA%\MCP Hub\crash.log`。
 
 ---
@@ -209,7 +210,7 @@ macOS `~/Library/Application Support/MCP Hub/`、Windows `%LOCALAPPDATA%\MCP Hub
 ```bash
 ./.venv/bin/python -m unittest discover -s tests    # Python:217
 cd macos   && make test                             # Swift 29 + 生命週期驗收 10
-cd windows && dotnet test MCPHub.Core.Tests/...     # .NET:24(需 Windows)
+cd windows && dotnet test MCPHub.Core.Tests/...     # .NET:72(Job Object、TcpTable 那 8 個要在 Windows 上跑)
 ```
 
 Python 測試涵蓋 store CRUD、金鑰加解密、每個 API 端點的成功與失敗路徑、**密鑰不會出現在任何回應中**、路由防呆(自動偵測參數路由遮蔽字面路由),以及**下游壞掉時 Hub 不會跟著斷線**(見 `tests/test_pool.py`)。用臨時 DB / 金鑰,不污染正式資料。
@@ -243,7 +244,7 @@ Python 測試涵蓋 store CRUD、金鑰加解密、每個 API 端點的成功與
 ## 尚未完成
 
 - Windows:全域快捷鍵、OpenAPI 匯入、服務目錄、Skill 調適、系統通知
-- Windows app 的版面與實機互動驗證(目前只有編譯器與型別檢查)
+- Windows app 其他頁面(工具、記錄、自訂 / 複合工具、設定)的實機互動驗證(「下游」頁已驗過)
 - 程式碼簽章(macOS notarization / Windows Authenticode)—— 兩者都要付費憑證
 - Intel macOS 的預先打包版本
 - OAuth client 預先註冊(無 DCR 服務的 client_id / secret 設定)

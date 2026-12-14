@@ -131,6 +131,42 @@
                 </ScrollViewer>
             </Grid>
 
+            <!--
+              安靜的短提示:做完一件不用處理的事時說一聲結果,幾秒後自己消失,點一下就關。
+              掛在內容區上,不掛在某一頁:新增完的下游可能在你切到別頁之後才連好。
+
+              單色:字的顏色、細框、淡淡的陰影。成功也不用綠色 —— 綠色是列上狀態條的語言,
+              提示只是一句話,不是狀態。
+            -->
+            <Border x:Name="ToastHost" Grid.Row="3"
+                    HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                    Margin="24,0,24,14" Padding="14,8,14,8"
+                    CornerRadius="8" BorderThickness="1"
+                    Background="{DynamicResource Surface}"
+                    BorderBrush="{DynamicResource Line}"
+                    Visibility="Collapsed" Cursor="Hand"
+                    ToolTip="按一下關掉"
+                    MouseLeftButtonUp="OnToastClicked">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="14" ShadowDepth="2" Direction="270"
+                                      Opacity="0.12" Color="Black"/>
+                </Border.Effect>
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="ToastShift"/>
+                </Border.RenderTransform>
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="ToastGlyph" Margin="0,1,8,0"
+                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                               FontSize="11" Foreground="{DynamicResource Ink2}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock x:Name="ToastText" MaxWidth="560"
+                               FontFamily="{DynamicResource UiFont}" FontSize="12.5"
+                               Foreground="{DynamicResource Ink}"
+                               TextWrapping="Wrap" VerticalAlignment="Center"
+                               AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
+            </Border>
+
             <Border Grid.Row="4" BorderThickness="0,1,0,0"
                     BorderBrush="{DynamicResource LineSoft}" Padding="18,8,18,8">
                 <TextBlock x:Name="FooterText" Style="{DynamicResource Meta}"/>

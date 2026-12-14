@@ -241,6 +241,36 @@
         </Setter>
     </Style>
 
+    <!-- 金鑰欄位。和 HubTextBox 同一個樣子,只是字變成圓點 —— token 不該在畫面上被人看到。
+         PasswordBox 照樣收得到 Ctrl+V(貼上是它的內建命令),只是不能複製出來。 -->
+    <Style x:Key="HubPasswordBox" TargetType="PasswordBox">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+        <Setter Property="CaretBrush" Value="{DynamicResource Ink}"/>
+        <Setter Property="SelectionBrush" Value="{DynamicResource Accent}"/>
+        <Setter Property="Padding" Value="8,5,8,5"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="PasswordBox">
+                    <Border x:Name="Bg" CornerRadius="5"
+                            Background="{DynamicResource Sunken}"
+                            BorderBrush="{DynamicResource Line}" BorderThickness="1">
+                        <ScrollViewer x:Name="PART_ContentHost"
+                                      Margin="{TemplateBinding Padding}"
+                                      VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Bg" Property="BorderBrush"
+                                    Value="{DynamicResource Accent}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- 整個 template 都要換掉。只設 Foreground 的話,深色模式下會留下一塊
          系統預設的白色方塊 —— 整個面板只有下拉選單在發光。 -->
     <Style x:Key="HubCombo" TargetType="ComboBox">

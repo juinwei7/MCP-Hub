@@ -69,6 +69,8 @@ public partial class MainWindow
         if (!isNew && t is null) { _customEditing = null; return; }
 
         ShowDetail(true);
+        // 同一個編輯器還開著:整塊留著(打到一半的字、焦點都在),不重建
+        if (ClaimDetail($"custom:{name}")) return;
         Detail.Children.Add(Ui.Heading(this, isNew ? "新增自訂工具" : $"編輯「{name}」"));
 
         var nameBox = Ui.Input(this, t?.Name ?? "");
@@ -119,7 +121,8 @@ public partial class MainWindow
         if (!isNew)
         {
             var del = Ui.Button(this, "刪除", "Quiet", () => _ = DeleteCustom(name));
-            del.Foreground = Ui.Brush(this, "Down");
+            // 跟著主題換:編輯器開著時不重建,固定的筆刷在切換淺色 / 深色後會留在舊的那一組
+            del.SetResourceReference(ForegroundProperty, "Down");
             bar.Children.Add(del);
         }
         bar.Children.Add(Ui.Button(this, "取消", "Quiet", () =>
@@ -260,6 +263,8 @@ public partial class MainWindow
         if (!isNew && t is null) { _compositeEditing = null; return; }
 
         ShowDetail(true);
+        // 同上。可用工具的清單是另外載入的,載到了才重建一次,步驟欄下的提示才會更新
+        if (ClaimDetail($"composite:{name}:{_state.StepTools.Count}")) return;
         Detail.Children.Add(Ui.Heading(this, isNew ? "新增複合工具" : $"編輯「{name}」"));
 
         var nameBox = Ui.Input(this, t?.Name ?? "");
@@ -302,7 +307,8 @@ public partial class MainWindow
         if (!isNew)
         {
             var del = Ui.Button(this, "刪除", "Quiet", () => _ = DeleteComposite(name));
-            del.Foreground = Ui.Brush(this, "Down");
+            // 跟著主題換:編輯器開著時不重建,固定的筆刷在切換淺色 / 深色後會留在舊的那一組
+            del.SetResourceReference(ForegroundProperty, "Down");
             bar.Children.Add(del);
         }
         bar.Children.Add(Ui.Button(this, "取消", "Quiet", () =>

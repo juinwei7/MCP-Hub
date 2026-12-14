@@ -15,6 +15,8 @@ namespace MCPHub.Core;
 public sealed partial class HubClient : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly string _token;
+    private readonly int _port;
     private readonly JsonSerializerOptions _json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -22,6 +24,8 @@ public sealed partial class HubClient : IDisposable
 
     public HubClient(string token, int port = BackendSupervisor.Port)
     {
+        _token = token;
+        _port = port;
         _http = new HttpClient
         {
             BaseAddress = new Uri($"http://127.0.0.1:{port}/api/v1/"),
@@ -41,13 +45,16 @@ public sealed partial class HubClient : IDisposable
         [property: JsonPropertyName("transport")] string Transport,
         [property: JsonPropertyName("auth_type")] string AuthType,
         [property: JsonPropertyName("enabled")] bool Enabled,
+        // ok | error | unknown | checking(後端正在連它:新增、編輯、檢查、授權之後)
         [property: JsonPropertyName("status")] string Status,
+        // checking 時是後端說它在做什麼(「連線中…」「抓工具中…」),其餘是結果或錯誤原因
         [property: JsonPropertyName("status_detail")] string StatusDetail,
         [property: JsonPropertyName("has_token")] bool HasToken,
         [property: JsonPropertyName("tool_count")] int? ToolCount = null)
     {
         public bool IsHealthy => Status == "ok";
         public bool IsErrored => Status == "error";
+        public bool IsChecking => Status == "checking";
     }
 
     public sealed record Tool(
@@ -197,6 +204,12 @@ public sealed partial class HubClient : IDisposable
         {
             resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 呼叫端沒有取消、卻被取消了 —— 那是 HttpClient 的 15 秒逾時。不轉成 HubException 的話,
+            // 呼叫端多半只接 HubException,這個例外就會一路漏到沒人處理的地方,畫面毫無反應。
+            throw new HubException("後端 15 秒內沒有回應,請稍後再試一次");
+        }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             throw new HubException($"連線失敗:{e.Message}");
@@ -225,6 +238,12 @@ public sealed partial class HubClient : IDisposable
         try
         {
             resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 呼叫端沒有取消、卻被取消了 —— 那是 HttpClient 的 15 秒逾時。不轉成 HubException 的話,
+            // 呼叫端多半只接 HubException,這個例外就會一路漏到沒人處理的地方,畫面毫無反應。
+            throw new HubException("後端 15 秒內沒有回應,請稍後再試一次");
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

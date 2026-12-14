@@ -170,4 +170,71 @@ public class NotificationGateTests
         Assert.Equal(new[] { "action.a1", "server.s1" },
                      result.Select(i => i.Id).OrderBy(x => x, StringComparer.Ordinal));
     }
+
+    // ── 使用者自己按的連線(macOS 版 Spec 010)───────────────
+
+    [Fact]
+    public void RecheckingAnErroredServerDoesNotNotifyAgain()
+    {
+        // 按「重新檢查」會短暫變成 checking;連完還是壞的,是同一件事,不該再通知
+        var gate = new NotificationGate();
+        gate.Prime(NoActions, new[] { Server("s1", status: "error") });
+        Assert.Empty(gate.Evaluate(NoActions, new[] { Server("s1", status: "checking") }));
+        Assert.Empty(gate.Evaluate(NoActions, new[] { Server("s1", status: "error") }));
+    }
+
+    [Fact]
+    public void CheckingIsNotItselfAnError()
+    {
+        var gate = new NotificationGate();
+        gate.Prime(NoActions, new[] { Server("s1") });
+        Assert.Empty(gate.Evaluate(NoActions, new[] { Server("s1", status: "checking") }));
+    }
+
+    [Fact]
+    public void AcknowledgedFailureDoesNotNotify()
+    {
+        // 剛新增、連不上:原因寫在那一列上,使用者正看著,不另外跳「下游異常」
+        var gate = new NotificationGate();
+        gate.Prime(NoActions, NoServers);
+        gate.Acknowledge("fresh");
+        Assert.Empty(gate.Evaluate(NoActions, new[] { Server("fresh", status: "error") }));
+    }
+
+    [Fact]
+    public void AcknowledgedServerStillNotifiesAfterRecoveringAndBreakingAgain()
+    {
+        // 之後背景健康檢查發現它又壞了,那是使用者沒看著時發生的,照常通知
+        var gate = new NotificationGate();
+        gate.Prime(NoActions, NoServers);
+        gate.Acknowledge("s1");
+        gate.Evaluate(NoActions, new[] { Server("s1", status: "error") });
+        gate.Evaluate(NoActions, new[] { Server("s1", status: "ok") });
+        Assert.Single(gate.Evaluate(NoActions, new[] { Server("s1", status: "error") }));
+    }
+
+    [Fact]
+    public void AcknowledgingBeforeTheCheckSurvivesTheCheckingPhase()
+    {
+        // Windows 在按下去的當下就先確認(不等事件):輪詢可能比事件先看到結果。
+        // 連線中那段期間的每一輪都不能把這個確認洗掉。
+        var gate = new NotificationGate();
+        gate.Prime(NoActions, new[] { Server("s1") });
+        gate.Acknowledge("s1");
+        Assert.Empty(gate.Evaluate(NoActions, new[] { Server("s1", status: "checking") }));
+        Assert.Empty(gate.Evaluate(NoActions, new[] { Server("s1", status: "checking") }));
+        Assert.Empty(gate.Evaluate(NoActions, new[] { Server("s1", status: "error") }));
+    }
+
+    [Fact]
+    public void AcknowledgedServerThatConnectsIsForgotten()
+    {
+        // 確認過、結果連上了:之後背景發現它壞掉,要通知
+        var gate = new NotificationGate();
+        gate.Prime(NoActions, new[] { Server("s1") });
+        gate.Acknowledge("s1");
+        gate.Evaluate(NoActions, new[] { Server("s1", status: "checking") });
+        gate.Evaluate(NoActions, new[] { Server("s1", status: "ok") });
+        Assert.Single(gate.Evaluate(NoActions, new[] { Server("s1", status: "error") }));
+    }
 }

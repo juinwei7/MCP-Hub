@@ -15,6 +15,8 @@ public enum Health
     Down,
     /// <summary>停用。不是壞掉,所以不給顏色。</summary>
     Off,
+    /// <summary>正在連,還不知道結果。灰色 —— 它沒壞,也還沒好,不給任何語意色。</summary>
+    Checking,
 }
 
 /// <summary>
@@ -139,6 +141,7 @@ public partial class HubRow : UserControl
         Health.Ok => Brush("Ok"),
         Health.Warn => Brush("Warn"),
         Health.Down => Brush("Down"),
+        // 連線中和停用同一個灰,但停用的色條是透明的(見 Refresh),連線中的看得到
         _ => Brush("Off"),
     };
 

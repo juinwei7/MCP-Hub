@@ -8,7 +8,9 @@ namespace MCPHub.Core;
 /// 驗證方式就是盯著螢幕看通知有沒有跳 —— 那既不可重複,也測不到「第二次不該跳」
 /// 這種否定條件。
 ///
-/// 規則與 macOS 版完全一致,連測試都是對照移植的。兩個平台的通知行為若在這裡
+/// 規則與 macOS 版完全一致,連測試都是對照移植的。
+///
+/// 不是執行緒安全的:Evaluate、Acknowledge 都在 UI 執行緒上呼叫(AppState 把事件切回 UI 執行緒處理)。兩個平台的通知行為若在這裡
 /// 分岔,使用者換平台時的體驗就會不一樣,而那種差異通常是無意造成的。
 /// </summary>
 public sealed class NotificationGate
@@ -57,7 +59,12 @@ public sealed class NotificationGate
         // 已離開待確認的就忘掉 —— 萬一同一個 id 之後又回到 WAITING,應該要再通知
         _notifiedActions = waiting;
 
+        // 正在重新連(checking)的維持原本的紀錄:按一下「重新檢查」會短暫離開 error,
+        // 若當成「恢復了」,連完還是壞的就會再通知一次同一件事。
+        var stillChecking = servers.Where(s => s.Enabled && s.IsChecking)
+                                   .Select(s => s.Slug).ToHashSet(StringComparer.Ordinal);
         var nowErrored = ErroredSlugs(servers);
+        nowErrored.UnionWith(_erroredServers.Where(stillChecking.Contains));
         foreach (var slug in nowErrored.Except(_erroredServers).OrderBy(s => s, StringComparer.Ordinal))
         {
             var s = servers.FirstOrDefault(x => x.Slug == slug);
@@ -69,6 +76,18 @@ public sealed class NotificationGate
 
         return result;
     }
+
+    /// <summary>
+    /// 這台下游的異常使用者已經看到了,不用再通知。
+    ///
+    /// 給「使用者自己按的」連線用(新增、編輯、檢查、全部檢查、打開開關、授權):他正看著那一列,
+    /// 失敗的原因就寫在列上;再跳一個「下游異常」的通知只是噪音。之後恢復、再壞掉
+    /// (背景健康檢查發現的),照常通知。
+    ///
+    /// 可以在連線開始前就呼叫:那一列在 checking 的期間會一直留在紀錄裡(見上面的
+    /// stillChecking),所以就算輪詢比事件先看到結果,也不會漏網跳出通知。
+    /// </summary>
+    public void Acknowledge(string slug) => _erroredServers.Add(slug);
 
     private static HashSet<string> WaitingIds(IEnumerable<HubClient.HubAction> actions) =>
         actions.Where(a => a.IsWaiting).Select(a => a.Id).ToHashSet(StringComparer.Ordinal);

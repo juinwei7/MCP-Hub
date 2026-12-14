@@ -56,6 +56,9 @@ public partial class MainWindow
         }
 
         ShowDetail(true, 560);
+        // 這幾頁的內容跟著資料變(偵測到的 client、讀到的設定),所以平常照常重建;
+        // 只有正在輸入框裡打字(貼設定、填分類名稱)時整塊留著,字才不會被洗掉
+        if (ClaimDetail($"settings:{_settingsTab}", keep: TypingInDetail())) return;
         switch (_settingsTab)
         {
             case SettingsTab.General: BuildGeneral(); break;
