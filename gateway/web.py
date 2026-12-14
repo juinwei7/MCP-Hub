@@ -28,21 +28,36 @@ async def _health_loop():
     """背景:定期檢查每台啟用的下游,更新狀態並刷新工具快取。"""
     while True:
         try:
-            for srv in store.enabled_servers():
-                status, detail, tools = await hub.check_server(srv)
-                store.set_server_status(srv["slug"], status, detail)
-                if tools is not None:
-                    store.cache_tools(srv["slug"], [(t.name, t.description, t.inputSchema) for t in tools])
-                _api.publish("server_status",
-                             {"slug": srv["slug"], "status": status, "detail": detail})
+            for listed in store.enabled_servers():
+                await _health_check(listed["slug"])
         except Exception:
             pass
         await asyncio.sleep(HEALTH_INTERVAL)
 
 
+async def _health_check(slug):
+    """
+    檢查一台。正在連的(checking)不碰 —— 新增、編輯、手動檢查、授權那邊會回報結果。
+
+    一圈要一台接一台檢查,清單是一開始讀的;輪到這台時重讀一次,才不會拿幾十秒前的
+    舊設定去連。寫入時再確認一次它沒在這段時間變成 checking:檢查到一半有人按了編輯,
+    這份用舊設定得到的結果就丟掉,不能蓋掉正在連的新設定(也不能閃一下舊的結果)。
+    """
+    srv = store.get_server(slug)
+    if srv is None or not srv["enabled"] or srv.get("status") == _api.CHECKING:
+        return
+    status, detail, tools = await hub.check_server(srv)
+    if not store.set_server_status_if_idle(slug, status, detail):
+        return
+    if tools is not None:
+        store.cache_tools(slug, [(t.name, t.description, t.inputSchema) for t in tools])
+    _api.publish_status(slug, status, detail, "health")
+
+
 @asynccontextmanager
 async def lifespan(app):
     store.init_db()
+    store.reset_checking()   # 上次關掉時還在連的,那個背景工作已經不在了
     store.backfill_github_category()  # 把之前誤匯入的 GitHub 工具歸到「GitHub」分類
     task = asyncio.create_task(_health_loop())
     yield
@@ -105,7 +120,7 @@ async def oauth_callback(code: str = "", state: str = "",
     if error:
         message = f"授權服務未完成授權:{error_description or error}"
     elif ok:
-        message = "已收到授權回呼,Hub 正在交換 token。可以關掉這個分頁,回到 app 重新整理工具。"
+        message = "已收到授權,Hub 正在連線、抓工具。可以關掉這個分頁回到 app,完成時那邊會告訴你。"
     else:
         message = "找不到對應的授權流程,可能已逾時或 state 不符。請回到 app 重新開始授權。"
     return HTMLResponse(_CALLBACK_PAGE.format(heading="OAuth 回呼", message=message))

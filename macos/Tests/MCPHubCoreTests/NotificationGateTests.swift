@@ -148,4 +148,39 @@ final class NotificationGateTests: XCTestCase {
                                 servers: [server("s1", status: "error")])
         XCTAssertEqual(Set(out.map(\.id)), ["action.a1", "server.s1"])
     }
+
+    // MARK: - 使用者自己按的連線(Spec 010)
+
+    func testRecheckingAnErroredServerDoesNotNotifyAgain() {
+        // 按「重新檢查」會短暫變成 checking;連完還是壞的,是同一件事,不該再通知
+        var gate = NotificationGate()
+        gate.prime(actions: [], servers: [server("s1", status: "error")])
+        XCTAssertTrue(gate.evaluate(actions: [], servers: [server("s1", status: "checking")]).isEmpty)
+        XCTAssertTrue(gate.evaluate(actions: [], servers: [server("s1", status: "error")]).isEmpty,
+                      "檢查前後都是壞的,不該再通知一次")
+    }
+
+    func testCheckingIsNotItselfAnError() {
+        var gate = NotificationGate()
+        gate.prime(actions: [], servers: [server("s1", status: "ok")])
+        XCTAssertTrue(gate.evaluate(actions: [], servers: [server("s1", status: "checking")]).isEmpty)
+    }
+
+    func testAcknowledgedFailureDoesNotNotify() {
+        // 剛新增、連不上:原因寫在那一列上,使用者正看著,不另外跳「下游異常」
+        var gate = NotificationGate()
+        gate.prime(actions: [], servers: [])
+        gate.acknowledge("fresh")
+        XCTAssertTrue(gate.evaluate(actions: [], servers: [server("fresh", status: "error")]).isEmpty)
+    }
+
+    func testAcknowledgedServerStillNotifiesAfterRecoveringAndBreakingAgain() {
+        // 之後背景健康檢查發現它又壞了,那是使用者沒看著時發生的,照常通知
+        var gate = NotificationGate()
+        gate.prime(actions: [], servers: [])
+        gate.acknowledge("s1")
+        _ = gate.evaluate(actions: [], servers: [server("s1", status: "error")])
+        _ = gate.evaluate(actions: [], servers: [server("s1", status: "ok")])
+        XCTAssertEqual(gate.evaluate(actions: [], servers: [server("s1", status: "error")]).count, 1)
+    }
 }

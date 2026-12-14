@@ -71,7 +71,7 @@ def init_db():
             ("command", "TEXT DEFAULT ''"),                   # stdio 啟動指令
             ("args", "TEXT DEFAULT '[]'"),                    # json:指令參數
             ("env", "TEXT DEFAULT '{}'"),                     # json:環境變數(可放金鑰)
-            ("status", "TEXT DEFAULT 'unknown'"),             # ok | error | unknown
+            ("status", "TEXT DEFAULT 'unknown'"),             # ok | error | unknown | checking
             ("status_detail", "TEXT DEFAULT ''"),
             ("checked_at", "TEXT DEFAULT ''"),
         ]:
@@ -379,6 +379,35 @@ def set_server_status(slug, status, detail=""):
             "UPDATE servers SET status = ?, status_detail = ?, checked_at = ? WHERE slug = ?",
             (status, detail, _now(), slug),
         )
+
+
+def set_server_status_if_idle(slug, status, detail=""):
+    """
+    只在這台下游不是 checking 時寫入,回傳有沒有寫。
+
+    給背景健康檢查用:它檢查到一半,使用者可能按了編輯,那份用舊設定得到的結果
+    不該蓋掉正在連的新設定。判斷和寫入是同一句 SQL —— 先讀再寫的話,中間那段
+    時間別的程序(或同一個事件迴圈的另一個請求)可能已經改了它。
+    """
+    with _db() as c:
+        cur = c.execute(
+            "UPDATE servers SET status = ?, status_detail = ?, checked_at = ? "
+            "WHERE slug = ? AND COALESCE(status, '') != 'checking'",
+            (status, detail, _now(), slug),
+        )
+        return cur.rowcount > 0
+
+
+def reset_checking():
+    """
+    後端啟動時呼叫:上次關掉時還在連的下游,改回 unknown。
+
+    checking 是「有一個背景工作正在連它」,那個工作跟著上一個程序一起沒了。
+    不清掉的話,停用中的下游會永遠寫著「連線中…」(健康檢查只看啟用的)。
+    """
+    with _db() as c:
+        c.execute("UPDATE servers SET status = 'unknown', status_detail = '' "
+                  "WHERE status = 'checking'")
 
 
 def list_servers():

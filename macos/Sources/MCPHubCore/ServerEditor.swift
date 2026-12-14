@@ -77,15 +77,22 @@ struct ServerEditor: View {
             }
 
             ActionBar {
-                if !isNew {
+                // 不能存的時候說為什麼,不要只是把按鈕灰掉
+                if let missing = missingField {
+                    Text(missing).font(.caption).foregroundStyle(Palette.ink3)
+                } else if !isNew {
                     Text("識別碼 \(existing?.slug ?? "") 不可更改")
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
             } trailing: {
                 Button("取消") { onDone(nil); dismiss() }
-                Button(isNew ? "新增" : "儲存") { save() }
+                    .disabled(busy)
+                // 存檔只是一瞬間的事:按下去存好就關,連下游在背景做,清單那一列會寫「連線中…」。
+                // 存的那一下還是要有回饋 —— 只把按鈕灰掉看起來像當掉。
+                Button(busy ? (isNew ? "新增中…" : "儲存中…") : (isNew ? "新增" : "儲存")) { save() }
                     .buttonStyle(.borderedProminent)
                     .disabled(busy || !isValid)
+                    .busySpinner(busy)
             }
         }
         .frame(width: 560, height: 480)
@@ -162,9 +169,14 @@ struct ServerEditor: View {
         return String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
     }
 
-    private var isValid: Bool {
-        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
-        return transport == "http" ? !baseURL.isEmpty : !command.isEmpty
+    private var isValid: Bool { missingField == nil }
+
+    /// 還缺什麼。nil 代表可以存。
+    private var missingField: String? {
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { return "還沒填名稱" }
+        if transport == "http" && baseURL.trimmingCharacters(in: .whitespaces).isEmpty { return "還沒填網址" }
+        if transport == "stdio" && command.trimmingCharacters(in: .whitespaces).isEmpty { return "還沒填指令" }
+        return nil
     }
 
     private func load() {

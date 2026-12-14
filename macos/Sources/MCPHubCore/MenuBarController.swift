@@ -129,13 +129,13 @@ final class MenuBarController {
     }
 
     private func serverItem(_ s: HubClient.Server) -> NSMenuItem {
-        let dot = !s.enabled ? "○" : (s.isHealthy ? "●" : (s.isErrored ? "▲" : "○"))
+        let dot = !s.enabled ? "○" : s.isChecking ? "◌" : (s.isHealthy ? "●" : (s.isErrored ? "▲" : "○"))
         let mi = NSMenuItem(title: "\(dot)  \(s.name)", action: #selector(toggleServer(_:)),
                             keyEquivalent: "")
         mi.target = self
         mi.representedObject = s.slug
         mi.state = s.enabled ? .on : .off
-        if s.isErrored && !s.statusDetail.isEmpty {
+        if (s.isErrored || s.isChecking) && !s.statusDetail.isEmpty {
             mi.toolTip = s.statusDetail
         }
         return mi

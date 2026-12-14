@@ -46,6 +46,10 @@ REPLY_TIMEOUT = DOWNSTREAM_TIMEOUT * 2
 # 是把整條連線判死。與其這樣,不如我們自己先回一個講得清楚的錯誤。
 TOTAL_TIMEOUT = 50
 
+# 管理端「連一次下游、抓工具」的上限(新增、編輯、檢查、重抓、背景健康檢查共用)。
+# 這些都在背景跑,畫面上那一列會一直寫著「連線中…」直到有結果 —— 所以一定要有盡頭。
+PROBE_TIMEOUT = float(os.environ.get("MCP_HUB_PROBE_TIMEOUT") or DOWNSTREAM_TIMEOUT)
+
 # 一次 tools/list 花在「連出去問下游」的總預算(秒,所有下游共用)。
 # Claude Code 給 MCP server 的連線預算是 30 秒,逾時的代價是整場工作階段斷線。
 # 所以預算用完就改用上一次的快取:給「稍微舊的工具清單」遠比斷線好。

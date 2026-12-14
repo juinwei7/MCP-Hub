@@ -392,30 +392,43 @@ class TestOAuth(ApiTest):
 
 # ── C. 健檢與重抓 ─────────────────────────────────────────
 class TestHealthChecks(ApiTest):
-    """用連不上的位址,讓失敗路徑成為確定性的測試,不依賴外部網路。"""
+    """
+    HTTP 層只驗「立刻回應、狀態是 checking」。背景做完之後的結果(錯誤原因、工具數、
+    事件)在 tests/test_live_status.py —— TestClient 每個請求結束就收掉自己的事件迴圈,
+    背景 task 活不到做完。
+    """
 
-    def test_check_unreachable_server_records_error(self):
+    def test_check_acknowledges_immediately(self):
         self.mkserver("unreach", base_url="http://127.0.0.1:1/mcp")
         r = self.c.post("/api/v1/servers/unreach/check", headers=AUTH)
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["status"], "error")
-        self.assertTrue(r.json()["detail"])
-        self.assertEqual(store.get_server("unreach")["status"], "error")
+        self.assertEqual(r.status_code, 202)
+        self.assertEqual(r.json()["status"], "checking")
+        self.assertEqual(r.json()["detail"], "連線中…")
+        self.assertIn("tool_count", r.json())
         self.assertTrue(store.get_server("unreach")["checked_at"])
 
-    def test_refresh_unreachable_returns_502(self):
+    def test_refresh_acknowledges_instead_of_waiting_for_502(self):
         self.mkserver("unreach2", base_url="http://127.0.0.1:1/mcp")
         r = self.c.post("/api/v1/servers/unreach2/refresh", headers=AUTH)
-        self.assertEqual(r.status_code, 502)
-        self.assertEqual(r.json()["error"], "downstream_error")
+        self.assertEqual(r.status_code, 202)
+        self.assertEqual(r.json()["detail"], "抓工具中…")
 
-    def test_check_all_counts_only_enabled(self):
+    def test_check_all_skips_disabled(self):
         self.mkserver("ca_on", base_url="http://127.0.0.1:1/mcp")
         self.mkserver("ca_off", base_url="http://127.0.0.1:1/mcp")
         store.set_server_enabled("ca_off", False)
-        r = self.c.post("/api/v1/servers/check-all", headers=AUTH).json()
-        self.assertEqual(r["checked"], r["ok"] + r["failed"])
+        r = self.c.post("/api/v1/servers/check-all", headers=AUTH)
+        self.assertEqual(r.status_code, 202)
+        self.assertGreaterEqual(r.json()["checked"], 1)
+        self.assertEqual(store.get_server("ca_on")["status"], "checking")
         self.assertEqual(store.get_server("ca_off")["status"], "unknown")   # 停用的沒被檢查
+
+    def test_create_returns_checking(self):
+        r = self.c.post("/api/v1/servers", headers=AUTH,
+                        json={"name": "Checking Soon", "base_url": "http://127.0.0.1:1/mcp"})
+        self.assertEqual(r.status_code, 201)
+        self.addCleanup(store.delete_server, r.json()["slug"])
+        self.assertEqual(r.json()["status"], "checking")
 
     def test_check_missing_returns_404(self):
         self.assertEqual(self.c.post("/api/v1/servers/ghost/check", headers=AUTH).status_code, 404)
@@ -428,8 +441,12 @@ class TestHealthChecks(ApiTest):
         得到「unhandled errors in a TaskGroup」—— 使用者無從判斷是網址錯、沒授權、
         還是對方掛了。這個問題是在原生 app 的畫面上看到才發現的。
         """
-        self.mkserver("legible", base_url="http://127.0.0.1:1/mcp")
-        detail = self.c.post("/api/v1/servers/legible/check", headers=AUTH).json()["detail"]
+        import asyncio
+        from gateway import hub
+        status, detail, _ = asyncio.run(hub.check_server(
+            {"slug": "legible", "transport": "http", "auth_type": "none",
+             "base_url": "http://127.0.0.1:1/mcp"}))
+        self.assertEqual(status, "error")
         self.assertNotIn("TaskGroup", detail, f"錯誤訊息仍是 TaskGroup 雜訊:{detail}")
         self.assertTrue(detail.strip(), "錯誤訊息不可為空")
 

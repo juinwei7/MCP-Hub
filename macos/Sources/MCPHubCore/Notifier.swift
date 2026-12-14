@@ -122,6 +122,11 @@ final class Notifier: NSObject {
         }
     }
 
+    /// 見 NotificationGate.acknowledge。
+    func acknowledge(_ slug: String) {
+        gate.acknowledge(slug)
+    }
+
     // MARK: - 送出
 
     private func post(id: String, title: String, body: String,
@@ -131,6 +136,9 @@ final class Notifier: NSObject {
             // 等於「沒有 Developer ID 就不提醒」,而待確認的票券正是
             // 最需要主動提醒的東西:它卡在那裡等人,而人不會定時去看選單列。
             log("系統通知不可用(available=\(available) authorized=\(authorized)),改用面板")
+            #if DEBUG
+            if DebugControl.isActive { return }   // 驗證用的測試版不能在使用者的畫面上跳面板
+            #endif
             let actionID = userInfo["actionID"] as? String
             AlertPanel.show(
                 title: title,

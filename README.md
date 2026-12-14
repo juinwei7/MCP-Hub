@@ -82,8 +82,9 @@ server 都原樣保留。Codex 的 TOML 是用文字層級增修的,不是整份
 
 ### 加第一台下游
 
-開 app → **下游** → **新增下游**。填名稱與網址(或 stdio 的指令),存檔後按
-**全部重新檢查**。綠色色條代表連上了,旁邊會顯示抓到幾個工具。
+開 app → **下游** → **新增下游**。填名稱與網址(或 stdio 的指令)存檔,它會自己在背景連線:
+那一列先寫「連線中…」,連上就變成綠色色條、顯示抓到幾個工具;連不上會寫出原因,
+旁邊直接有「編輯」「重新檢查」。
 
 已經在 Claude 裡設定過 MCP server 的話,**設定 → 匯入下游**可以直接把它們
 讀進來,不用一台台重打。
@@ -100,7 +101,8 @@ server 都原樣保留。Codex 的 TOML 是用文字層級增修的,不是整份
 - **本機檔案參數** —— 下游在 inputSchema 用 `"contentEncoding": "base64"` 標出檔案欄位,AI 那邊就改填本機路徑,
   Hub 轉發時讀檔換成 base64(單檔 25 MB 內);呼叫記錄只留路徑。不然 AI 得自己把整個檔案的 base64 打出來。
 - **金鑰靜態加密** —— bearer token / env / headers / OAuth token 以 Fernet 加密存 SQLite,金鑰另存 `.secret_key`。
-- **健康監測** —— 背景定時檢查下游,狀態以列首色條呈現,支援一鍵「全部檢查」。
+- **健康監測** —— 背景定時檢查下游,狀態以列首色條呈現,支援一鍵「全部檢查」。新增、編輯、檢查都在背景連線,
+  畫面即時顯示「連線中…」與結果(後端以 SSE 推送,不必等輪詢)。
 - **OAuth 2.1 + PKCE** —— 動態註冊(DCR)、自動換新 token。授權伺服器忘了我們的
   註冊時,可以「清除授權」重跑一次註冊,不必刪掉整台下游。
 - **呼叫記錄** —— 每次經 Hub 的呼叫都入庫,可分頁、只看錯誤。
@@ -195,8 +197,9 @@ tests/              Python 測試(標準庫 unittest,免裝 pytest)
 | `MCP_HUB_PORT` | `8765` | 後端 port(OAuth redirect_uri 綁在上面,不建議改) |
 | `MCP_HUB_DB` | `actions.db` | SQLite 路徑 |
 | `MCP_HUB_KEY` | `.secret_key` | 加密金鑰檔路徑 |
+| `MCP_HUB_PROBE_TIMEOUT` | `20` | 連一次下游、抓工具的上限(秒) |
 
-app 會把前兩個以外的都指向自己的資料目錄:
+app 會把 `MCP_HUB_DB`、`MCP_HUB_KEY` 指向自己的資料目錄:
 macOS `~/Library/Application Support/MCP Hub/`、Windows `%LOCALAPPDATA%\MCP Hub\`。
 
 ---
@@ -204,8 +207,8 @@ macOS `~/Library/Application Support/MCP Hub/`、Windows `%LOCALAPPDATA%\MCP Hub
 ## 開發
 
 ```bash
-./.venv/bin/python -m unittest discover -s tests    # Python:192
-cd macos   && make test                             # Swift 16 + 生命週期驗收 10
+./.venv/bin/python -m unittest discover -s tests    # Python:217
+cd macos   && make test                             # Swift 29 + 生命週期驗收 10
 cd windows && dotnet test MCPHub.Core.Tests/...     # .NET:24(需 Windows)
 ```
 

@@ -225,21 +225,19 @@ def list_servers():
 
 
 # 字面路徑要宣告在 /servers/{slug} 之前,避免被當成 slug 吃掉。
-@guarded.post("/servers/check-all")
+@guarded.post("/servers/check-all", status_code=202)
 async def check_all():
+    """
+    每台啟用的下游都標成 checking、各自在背景連,立刻回應。
+
+    以前是全部連完才回 —— 最慢的那台決定整個請求多久,而 app 的請求 15 秒就放棄,
+    於是「全部檢查」常常以錯誤收場,其實檢查都做完了。現在每台一完成就推自己的
+    server_status,畫面一列一列更新。
+    """
     servers = [s for s in store.list_servers() if s["enabled"]]
-
-    async def one(srv):
-        status, detail, tools = await hub.check_server(srv)
-        store.set_server_status(srv["slug"], status, detail)
-        if tools is not None:
-            store.cache_tools(srv["slug"], [(t.name, t.description, t.inputSchema) for t in tools])
-        publish("server_status", {"slug": srv["slug"], "status": status, "detail": detail})
-        return status == "ok"
-
-    results = await asyncio.gather(*(one(s) for s in servers), return_exceptions=True)
-    ok = sum(1 for r in results if r is True)
-    return {"checked": len(servers), "ok": ok, "failed": len(servers) - ok}
+    for srv in servers:
+        _start_probe(srv["slug"], "check_all")
+    return {"checked": len(servers)}
 
 
 @guarded.post("/servers", status_code=201)
@@ -265,7 +263,9 @@ async def add_server(payload: dict):
         payload.get("auth_type") or "none", payload.get("bearer_token") or None,
         transport, (payload.get("command") or "").strip(), args_json, env_json,
     )
-    await _probe(slug)
+    # 存好就回,連線在背景。以前在這裡等連完:下游慢或連不上時,app 的請求先逾時、
+    # 顯示「新增失敗」,但下游其實已經存了 —— 再按一次就多出一台 _2。
+    _start_probe(slug, "added")
     return _server_out(store.get_server(slug), store.count_tools(slug))
 
 
@@ -295,63 +295,109 @@ async def update_server(slug: str, payload: dict):
         pick("transport", srv.get("transport") or "http"),
         (pick("command", srv.get("command") or "") or "").strip(), args_json, env_json,
     )
-    await _probe(slug)
+    _start_probe(slug, "updated")
     return _server_out(store.get_server(slug), store.count_tools(slug))
 
 
+# 用到 _start_probe 的端點一律是 async def:背景 task 要建在事件迴圈上,而同步的
+# 端點(def)是 FastAPI 丟到執行緒池跑的,那裡沒有事件迴圈。
 @guarded.delete("/servers/{slug}", status_code=204)
-def delete_server(slug: str):
+async def delete_server(slug: str):
     _get_server_or_404(slug)
+    _cancel_probe(slug)
     store.delete_server(slug)
     publish("server_changed", {"slug": slug, "deleted": True})
 
 
 @guarded.patch("/servers/{slug}/enabled")
-def set_enabled(slug: str, payload: dict):
-    _get_server_or_404(slug)
+async def set_enabled(slug: str, payload: dict):
+    srv = _get_server_or_404(slug)
     if "enabled" not in payload:
         _fail(400, "invalid_request", "必須提供 enabled。")
     # 明確值而非 toggle:兩個 client 同時 toggle 會互相抵銷。
-    store.set_server_enabled(slug, bool(payload["enabled"]))
+    enabled = bool(payload["enabled"])
+    store.set_server_enabled(slug, enabled)
     publish("server_changed", {"slug": slug})
+    # 打開就是「要開始用它了」,當場連一次 —— 不然那一列顯示的是停用前(可能是
+    # 很久以前)的狀態,要等下一輪健康檢查才知道現在通不通。
+    if enabled and not srv["enabled"]:
+        _start_probe(slug, "enabled")
     return _server_out(store.get_server(slug), store.count_tools(slug))
 
 
-@guarded.post("/servers/{slug}/check")
+@guarded.post("/servers/{slug}/check", status_code=202)
 async def check_server(slug: str):
-    srv = _get_server_or_404(slug)
-    status, detail, tools = await hub.check_server(srv)
-    store.set_server_status(slug, status, detail)
-    if tools is not None:
-        store.cache_tools(slug, [(t.name, t.description, t.inputSchema) for t in tools])
-    publish("server_status", {"slug": slug, "status": status, "detail": detail})
-    return {"status": status, "detail": detail, "tool_count": store.count_tools(slug)}
+    _get_server_or_404(slug)
+    _start_probe(slug, "check")
+    return _probe_ack(slug)
 
 
-@guarded.post("/servers/{slug}/refresh")
+@guarded.post("/servers/{slug}/refresh", status_code=202)
 async def refresh_server(slug: str):
     _get_server_or_404(slug)
-    ok, detail = await _probe(slug)
-    if not ok:
-        _fail(502, "downstream_error", detail)
-    return {"tool_count": store.count_tools(slug), "detail": detail}
+    _start_probe(slug, "refresh", "抓工具中…")
+    return _probe_ack(slug)
 
 
-async def _probe(slug):
-    """連一次下游、更新工具快取與狀態。新增 / 編輯 / 重抓共用。"""
+def _probe_ack(slug):
+    """檢查 / 重抓的回應。保留原本的鍵,舊的 client 解碼不會壞,只是拿到的是 checking。"""
     srv = store.get_server(slug)
-    try:
-        tools = await hub.fetch_tools(srv)
+    return {"status": srv["status"], "detail": srv["status_detail"] or "",
+            "tool_count": store.count_tools(slug)}
+
+
+# ── 背景連下游 ────────────────────────────────────────────
+# 新增、編輯、檢查、重抓、全部檢查、打開開關都走這裡:先標成 checking 並推事件,
+# 端點立刻回應;連線在背景做完再推一次結果。畫面靠事件即時更新,不必等輪詢。
+CHECKING = "checking"
+_probes = {}   # slug → 正在連它的 asyncio.Task;同一台同時只留最新的一個
+
+
+def _start_probe(slug, reason, label="連線中…"):
+    """標成 checking、推事件、開背景 task。回傳那個 task(測試用來等它做完)。"""
+    _cancel_probe(slug)   # 編輯後舊設定的結果沒有意義;重複按檢查也只要最後一次的
+    store.set_server_status(slug, CHECKING, label)
+    publish_status(slug, CHECKING, label, reason)
+    task = asyncio.get_running_loop().create_task(_probe(slug, reason))
+    _probes[slug] = task
+    task.add_done_callback(lambda t: _probes.pop(slug, None) if _probes.get(slug) is t else None)
+    return task
+
+
+def _cancel_probe(slug):
+    task = _probes.pop(slug, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+async def _probe(slug, reason):
+    srv = store.get_server(slug)
+    if srv is None:
+        return
+    status, detail, tools = await hub.check_server(srv)
+    # 等的這段時間可能被更新的檢查取代、或下游被刪了:那就什麼都不寫。
+    # 被取代的通常已經被 cancel,這裡是保險 —— 刪掉的下游寫進工具快取會留下孤兒。
+    if _probes.get(slug) is not asyncio.current_task() or store.get_server(slug) is None:
+        return
+    if tools is not None:
         store.cache_tools(slug, [(t.name, t.description, t.inputSchema) for t in tools])
-        detail = f"{len(tools)} 個工具"
-        store.set_server_status(slug, "ok", detail)
-        publish("server_status", {"slug": slug, "status": "ok", "detail": detail})
-        return True, detail
-    except Exception as e:
-        detail = str(e)[:200]
-        store.set_server_status(slug, "error", detail)
-        publish("server_status", {"slug": slug, "status": "error", "detail": detail})
-        return False, detail
+    store.set_server_status(slug, status, detail)
+    publish_status(slug, status, detail, reason)
+
+
+def publish_status(slug, status, detail, reason):
+    """
+    下游狀態變了。reason 說是為什麼連的(added / updated / check / refresh /
+    check_all / enabled / oauth / health)—— client 靠它分辨「這是我剛按的」還是
+    背景健康檢查,決定要不要給提示、要不要跳異常通知。name 與 tool_count 一起帶上,
+    提示不必再查一次。
+    """
+    srv = store.get_server(slug)
+    publish("server_status", {
+        "slug": slug, "name": srv["name"] if srv else slug,
+        "status": status, "detail": detail, "reason": reason,
+        "tool_count": store.count_tools(slug),
+    })
 
 
 # ── 下游工具 ──────────────────────────────────────────────
@@ -447,15 +493,35 @@ def decide_action(action_id: str, payload: dict):
 # 已知限制:hub_server 是獨立程序,它寫入的呼叫記錄不會觸發這裡的廣播。
 # client 需要時自行重新查詢補足。
 _subscribers = set()
+_loops = {}   # 訂閱者的佇列 → 它所在的事件迴圈
 
 
 def publish(event, data=None):
-    """對所有訂閱者送一個事件。滿了就丟棄 —— 慢的 client 不該拖住健檢迴圈。"""
+    """
+    對所有訂閱者送一個事件。滿了就丟棄 —— 慢的 client 不該拖住健檢迴圈。
+
+    同步的端點(def)跑在 FastAPI 的執行緒池,從那裡直接 put_nowait 不是執行緒安全的:
+    等在 /events 的那一頭不會被叫醒,事件要等事件迴圈剛好有別的事才送出去。
+    所以從別的執行緒來時,交給佇列所在的迴圈去放。
+    """
+    item = (event, data or {})
+    try:
+        here = asyncio.get_running_loop()
+    except RuntimeError:
+        here = None
     for q in list(_subscribers):
-        try:
-            q.put_nowait((event, data or {}))
-        except asyncio.QueueFull:
-            pass
+        loop = _loops.get(q)
+        if loop is not None and loop is not here and loop.is_running():
+            loop.call_soon_threadsafe(_offer, q, item)
+        else:
+            _offer(q, item)
+
+
+def _offer(q, item):
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
 
 
 @guarded.get("/events")
@@ -463,6 +529,7 @@ async def events():
     from fastapi.responses import StreamingResponse
 
     q = asyncio.Queue(maxsize=100)
+    _loops[q] = asyncio.get_running_loop()
     _subscribers.add(q)
 
     async def stream():
@@ -473,6 +540,7 @@ async def events():
                 yield _sse(event, data)
         finally:
             _subscribers.discard(q)   # 斷線一定要清掉,否則連線會累積
+            _loops.pop(q, None)
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache"})
@@ -514,15 +582,37 @@ async def oauth_start(slug: str):
         _fail(400, "unsupported_transport", "只有 http 下游支援 OAuth 授權。")
 
     flow = auth.ConsoleOAuthFlow.start(slug)
-    provider = await auth.provider_for(srv, flow.redirect_handler, flow.callback_handler)
+    came_back = asyncio.Event()
+
+    async def callback_handler():
+        result = await flow.callback_handler()
+        # 瀏覽器那邊按了允許、被導回來了 —— 接下來換 token、抓工具是 Hub 自己的事,
+        # 那一列從這裡開始寫「連線中」。以前這段完全沒有回饋,做完也不抓工具,
+        # 要使用者自己想到去按「重抓工具」。
+        came_back.set()
+        store.set_server_status(slug, CHECKING, "授權完成,連線中…")
+        publish_status(slug, CHECKING, "授權完成,連線中…", "oauth")
+        return result
+
+    provider = await auth.provider_for(srv, flow.redirect_handler, callback_handler)
     err_box = {}
 
     async def run():
         try:
             async with hub._http_session(srv["base_url"], auth=provider) as s:
-                await s.list_tools()
+                tools = (await s.list_tools()).tools
+            if store.get_server(slug) is not None:
+                store.cache_tools(slug, [(t.name, t.description, t.inputSchema) for t in tools])
+                store.set_server_status(slug, "ok", f"{len(tools)} 個工具")
+                publish_status(slug, "ok", f"{len(tools)} 個工具", "oauth")
         except Exception as e:
             err_box["err"] = e
+            # 還沒回來就失敗的(開不出授權網址)由下面的 502 回報;回來之後才失敗的
+            # (換 token 被拒、連不上)只有這裡知道,寫在那一列上。
+            if came_back.is_set() and store.get_server(slug) is not None:
+                detail = f"授權失敗:{hub.exception_details(e) or '未知錯誤'}"[:200]
+                store.set_server_status(slug, "error", detail)
+                publish_status(slug, "error", detail, "oauth")
         finally:
             auth.persist_discovered_metadata(slug, provider)
             flow.close()
@@ -533,6 +623,10 @@ async def oauth_start(slug: str):
     if url_fut.done() and not url_fut.cancelled() and url_fut.exception() is None:
         # 背景任務繼續等 callback,不能取消。
         return {"authorization_url": str(url_fut.result())}
+    if task.done() and "err" not in err_box:
+        # 已經有有效的 token,不用到瀏覽器就連上了(工具也抓好了)。以前這條路
+        # 會掉到下面回 502「未知錯誤」。
+        return {"authorization_url": ""}
 
     if not task.done():
         task.cancel()

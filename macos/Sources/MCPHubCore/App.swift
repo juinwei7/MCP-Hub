@@ -25,14 +25,34 @@ final class AppState: ObservableObject {
 
     fileprivate static let hotKeyDefaultsKey = "globalHotKeyEnabled"
 
+    /// 底部的短提示:做完、不用處理的事(「已新增「X」,抓到 12 個工具」)。
+    /// 錯誤不走這裡 —— 錯誤要留著、要能處理,寫在列上或 AlertLine。
+    @Published var toast: ToastMessage?
+    /// 「全部檢查」那一批還沒連完的下游。按鈕在這段期間寫「檢查中…」並停用。
+    @Published private(set) var checkAllBatch: Set<String> = []
+    @Published private(set) var checkAllSending = false
+
     let supervisor = BackendSupervisor()
     let notifier = Notifier()
     private var refreshTask: Task<Void, Never>?
+    private var eventsTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+    private var refreshing: Task<Void, Never>?
+    private var refreshAgain = false
+    /// 事件連線通著沒。斷著的時候,有下游在連就改成兩秒輪詢一次,別讓「連線中…」掛著。
+    private var eventsConnected = false
+    /// 重新整理自己失敗時留下的訊息。成功時只清掉這一則 —— 動作失敗的原因要留到
+    /// 使用者按掉為止,不能被緊接著(現在一有事件就跑)的重新整理蓋掉。
+    private var refreshError: String?
 
     var client: HubClient { HubClient(token: supervisor.token) }
 
     var healthy: Int { servers.filter { $0.enabled && $0.isHealthy }.count }
     var errored: Int { servers.filter { $0.enabled && $0.isErrored }.count }
+
+    var checkingAll: Bool {
+        checkAllSending || servers.contains { checkAllBatch.contains($0.slug) && $0.isChecking }
+    }
 
     var pendingCount: Int { actions.filter(\.isWaiting).count }
     var totalTools: Int { servers.compactMap(\.toolCount).reduce(0, +) }
@@ -55,6 +75,9 @@ final class AppState: ObservableObject {
     /// 快捷鍵只在後端就緒時才有意義,但註冊本身跟後端無關 —— 先註冊,
     /// 按下去時如果還沒就緒就什麼也不做,比「有時候有、有時候沒有」好預測。
     func applyHotKeySetting() {
+        #if DEBUG
+        if DebugControl.isActive { return }   // 測試版不跟正式的 Hub 搶同一個快捷鍵
+        #endif
         UserDefaults.standard.set(hotKeyEnabled, forKey: Self.hotKeyDefaultsKey)
         guard hotKeyEnabled else {
             GlobalHotKey.shared.unregister()
@@ -75,12 +98,86 @@ final class AppState: ObservableObject {
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
-                try? await Task.sleep(for: .seconds(10))
+                let fast = self.map { !$0.eventsConnected && $0.servers.contains(where: \.isChecking) } ?? false
+                try? await Task.sleep(for: .seconds(fast ? 2 : 10))
+            }
+        }
+        startListening()
+    }
+
+    // ── 即時事件 ──────────────────────────────────────────
+    /// 讀後端的 /events。斷線一秒後重連;輪詢一直都在,漏掉的事件只是慢一點,不會錯。
+    private func startListening() {
+        eventsTask?.cancel()
+        eventsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let stream = self?.client.events() else { return }
+                do {
+                    for try await event in stream { self?.handle(event) }
+                } catch {}
+                self?.eventsConnected = false
+                try? await Task.sleep(for: .seconds(1))
             }
         }
     }
 
+    private func handle(_ event: HubEvent) {
+        switch event.name {
+        case "ready":
+            eventsConnected = true   // (重新)連上了;斷線那段時間可能漏了事件,下面補一次重新整理
+        case "server_status":
+            if let status = try? JSONDecoder().decode(ServerStatusEvent.self, from: event.data) {
+                // 自己按的失敗,原因就寫在那一列上,不另外跳「下游異常」(Spec 010 C-5)。
+                // 一定要在重新整理之前:重新整理會拿新的清單去比,決定要不要通知。
+                if status.isUserInitiated && status.status == "error" {
+                    notifier.acknowledge(status.slug)
+                }
+                if let text = status.toastText { showToast(text) }
+            }
+        default:
+            break
+        }
+        Task { await refresh() }
+    }
+
+    func showToast(_ text: String, kind: ToastMessage.Kind = .done) {
+        let message = ToastMessage(text: text, kind: kind)
+        toast = message
+        // 提示幾秒就消失,看不到畫面的人來不及去找它 —— 直接唸出來
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text,
+                                        .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled, self?.toast?.id == message.id else { return }
+            self?.toast = nil
+        }
+    }
+
+    /// 重新整理。同時只跑一個:跑的途中又有人要(事件、輪詢、彈窗),跑完再補跑一次。
+    ///
+    /// 事件一來就重新整理,而事件常常一次來好幾個(全部檢查)。各跑各的話,先送出的
+    /// 請求可能晚回來,把比較新的狀態蓋回「連線中…」。排成一列就不會。
     func refresh() async {
+        if let running = refreshing {
+            refreshAgain = true
+            await running.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                self.refreshAgain = false
+                await self.fetchEverything()
+            } while self.refreshAgain
+            self.refreshing = nil
+        }
+        refreshing = task
+        await task.value
+    }
+
+    private func fetchEverything() async {
         do {
             // 工具數也一起抓:側邊欄一直顯示著這兩個計數,只在點進分頁時才載入的話,
             // 在那之前它們會是 0 —— 錯的數字比沒有數字更糟。
@@ -92,11 +189,14 @@ final class AppState: ObservableObject {
             customTools = custom
             compositeTools = comp
             paused = isPaused
-            lastError = nil
+            if lastError != nil && lastError == refreshError { lastError = nil }
+            refreshError = nil
+            if !checkAllSending && !checkingAll { checkAllBatch = [] }
 
             notifier.sync(actions: act, servers: srv)
         } catch {
-            lastError = error.localizedDescription
+            refreshError = error.localizedDescription
+            lastError = refreshError
         }
     }
 
@@ -159,8 +259,18 @@ final class AppState: ObservableObject {
         await refresh()
     }
 
+    /// 每台啟用的下游都在背景連,各自完成就各自更新(後端推事件)。
     func checkAll() async {
-        _ = try? await client.checkAll()
+        checkAllSending = true
+        defer { checkAllSending = false }
+        do {
+            // 後端檢查的是「當下啟用的」那些,這裡記同一批;回應只說有幾台
+            let batch = Set(servers.filter(\.enabled).map(\.slug))
+            _ = try await client.checkAll()
+            checkAllBatch = batch
+        } catch {
+            lastError = error.localizedDescription
+        }
         await refresh()
     }
 
@@ -170,6 +280,7 @@ final class AppState: ObservableObject {
 
     func shutdown() {
         refreshTask?.cancel()
+        eventsTask?.cancel()
         supervisor.stop()
     }
 }
@@ -198,6 +309,14 @@ final class WindowController {
             w.setFrameAutosaveName("MCPHubMainWindow")
             window = w
         }
+        #if DEBUG
+        // 驗證用的測試版:不搶前景、不出現在使用者的畫面上(見 DebugControl)
+        if DebugControl.isActive {
+            window?.level = DebugControl.desktopLevel
+            window?.orderFrontRegardless()
+            return
+        }
+        #endif
         // accessory 政策下要主動搶焦點,否則視窗會開在背景
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -213,7 +332,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let windows = WindowController(state: state)
         self.windows = windows
+        #if DEBUG
+        DebugControl.install(state: state)
+        // 測試版不在使用者的選單列多放一個圖示(會點錯)
+        if !DebugControl.isActive { menuBar = MenuBarController(state: state, windows: windows) }
+        #else
         menuBar = MenuBarController(state: state, windows: windows)
+        #endif
         // 提醒面板上的「開啟」要能把視窗叫出來
         state.notifier.onOpenWindow = { [weak windows] in windows?.show() }
         state.boot()

@@ -17,7 +17,9 @@ struct HubClient {
         let transport: String
         let authType: String
         let enabled: Bool
+        /// ok | error | unknown | checking(後端正在連它:新增、編輯、檢查、授權之後)
         let status: String
+        /// checking 時是後端說它在做什麼(「連線中…」「抓工具中…」),其餘是結果或錯誤原因
         let statusDetail: String
         let toolCount: Int?
         let hasToken: Bool
@@ -28,6 +30,7 @@ struct HubClient {
         var id: String { slug }
         var isHealthy: Bool { status == "ok" }
         var isErrored: Bool { status == "error" }
+        var isChecking: Bool { status == "checking" }
 
         enum CodingKeys: String, CodingKey {
             case slug, name, transport, enabled, status

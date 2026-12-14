@@ -20,7 +20,10 @@ final class BackendSupervisor {
     /// 後端必須固定這個 port —— auth.py 把 {BASE_URL}/oauth/callback 註冊成
     /// OAuth redirect_uri,授權伺服器把 client_id 綁在上面。換 port 等於所有
     /// OAuth 下游的動態註冊失效,使用者每次開 app 都要重新授權。
-    static let port = 8765
+    ///
+    /// MCPHUB_PORT 只給驗證用:正式的 Hub 開著時,另起一份測試版要用別的 port
+    /// (配 MCPHUB_DATA_DIR)。那一份不能測 OAuth,後端啟動時也會警告。
+    static let port = Int(ProcessInfo.processInfo.environment["MCPHUB_PORT"] ?? "") ?? 8765
 
     private(set) var state: State = .stopped {
         didSet { if state != oldValue { onStateChange?(state) } }

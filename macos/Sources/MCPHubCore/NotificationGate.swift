@@ -46,7 +46,11 @@ struct NotificationGate {
         // 已離開待確認的就忘掉 —— 萬一同一個 id 之後又回到 WAITING,應該要再通知
         notifiedActions = waiting
 
+        // 正在重新連(checking)的維持原本的紀錄:按一下「重新檢查」會短暫離開 error,
+        // 若當成「恢復了」,連完還是壞的就會再通知一次同一件事。
+        let stillChecking = Set(servers.filter { $0.enabled && $0.isChecking }.map(\.slug))
         let nowErrored = Set(Self.erroredSlugs(servers))
+            .union(erroredServers.intersection(stillChecking))
         for slug in nowErrored.subtracting(erroredServers).sorted() {
             guard let s = servers.first(where: { $0.slug == slug }) else { continue }
             out.append(Item(id: "server.\(slug)",
@@ -57,6 +61,15 @@ struct NotificationGate {
         erroredServers = nowErrored
 
         return out
+    }
+
+    /// 這台下游的異常使用者已經看到了,不用再通知。
+    ///
+    /// 給「使用者自己按的」連線用(新增、編輯、檢查、授權):他正看著那一列,失敗的
+    /// 原因就寫在列上;再跳一個系統通知或提醒面板說「下游異常」只是噪音。
+    /// 之後恢復、再壞掉(背景健康檢查發現的),照常通知。
+    mutating func acknowledge(_ slug: String) {
+        erroredServers.insert(slug)
     }
 
     private static func waitingIDs(_ actions: [HubClient.Action]) -> [String] {

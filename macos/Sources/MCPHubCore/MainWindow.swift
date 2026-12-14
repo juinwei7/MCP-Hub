@@ -8,6 +8,7 @@ import SwiftUI
 struct MainWindow: View {
     @ObservedObject var state: AppState
     @State private var section: Section = .servers
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum Section: String, Hashable, CaseIterable {
         case servers, tools, logs, actions, customTools, composites, settings
@@ -68,6 +69,16 @@ struct MainWindow: View {
                         content
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // 提示掛在內容區上,不掛在某一頁:新增完的下游可能在你切到別頁之後才連好
+                    .overlay(alignment: .bottom) {
+                        if let toast = state.toast {
+                            ToastView(message: toast) { state.toast = nil }
+                                .padding(.bottom, 46)   // 讓開底部狀態列
+                                .transition(reduceMotion ? .opacity
+                                            : .opacity.combined(with: .offset(y: 8)))
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: state.toast)
                 }
             default:
                 BackendNotReady(state: state)
@@ -244,7 +255,9 @@ private struct BackendNotReady: View {
 // ── 下游 ──────────────────────────────────────────────────
 private struct ServersView: View {
     @ObservedObject var state: AppState
-    @State private var busy: String?
+    /// 這一列正在送出的動作(刪除、開關、準備授權)。連下游的進度不在這裡 ——
+    /// 那是後端的 checking 狀態,選單列、其他 client 看到的是同一件事。
+    @State private var working: [String: String] = [:]
     @State private var editing: HubClient.Server?
     @State private var creating = false
     @State private var deleting: HubClient.Server?
@@ -255,10 +268,15 @@ private struct ServersView: View {
         state.servers.filter { $0.enabled && $0.isErrored }
     }
 
+    private var nothingToCheck: Bool { !state.servers.contains(where: \.enabled) }
+
     var body: some View {
         VStack(spacing: 0) {
             SectionBar(title: "下游") {
-                Button("全部檢查") { checkAll() }
+                Button(state.checkingAll ? "檢查中…" : "全部檢查") { checkAll() }
+                    .disabled(state.checkingAll || nothingToCheck)
+                    .help(nothingToCheck ? "沒有啟用中的下游" : "重新連每一台啟用中的下游")
+                    .busySpinner(state.checkingAll)
                 Button {
                     creating = true
                 } label: {
@@ -308,18 +326,43 @@ private struct ServersView: View {
         } message: {
             Text("連同它的工具快取與 OAuth 授權一起刪除。Claude 會立刻看不到這些工具。")
         }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: DebugControl.rowAction)) { note in
+            guard let info = note.object as? [String],
+                  let s = state.servers.first(where: { $0.slug == info[0] }) else { return }
+            switch info[1] {
+            case "edit": editing = s
+            case "check": check(s)
+            case "refresh": refresh(s)
+            case "oauth": startOAuth(s)
+            case "delete": deleting = s
+            case "confirmdelete": deleting = s; performDelete()
+            case "on", "off": setEnabled(s, info[1] == "on")
+            default: break
+            }
+        }
+        #endif
     }
 
     private func row(_ s: HubClient.Server) -> some View {
-        HubRow(health: health(s),
-               title: s.name,
-               detail: detailLine(s),
-               detailIsMachine: !(s.isErrored && !s.statusDetail.isEmpty),
-               dimmed: !s.enabled,
-               count: s.toolCount.map { (String($0), "工具") }) {
-            if busy == s.slug {
-                ProgressView().controlSize(.small)
-            } else {
+        let progress = progressText(s)
+        let broken = progress == nil && s.enabled && s.isErrored
+        return HubRow(health: health(s),
+                      title: s.name,
+                      detail: detailLine(s),
+                      detailIsMachine: !broken,
+                      dimmed: !s.enabled,
+                      // 壞掉的那一列把位置讓給修復的按鈕;它的工具數是上一次的,不是現在的
+                      count: broken ? nil : s.toolCount.map { (String($0), "工具") },
+                      progress: progress) {
+            if broken {
+                Button("編輯") { editing = s }
+                    .buttonStyle(InlineButtonStyle())
+                    .help("改網址、金鑰或指令")
+                Button("重新檢查") { check(s) }
+                    .buttonStyle(InlineButtonStyle())
+            }
+            if working[s.slug] == nil {
                 RowActions {
                     RowMenu {
                         Button("編輯…") { editing = s }
@@ -340,17 +383,29 @@ private struct ServersView: View {
                 }
             }
             HubSwitch(isOn: Binding(get: { s.enabled }, set: { setEnabled(s, $0) }))
+                .disabled(working[s.slug] != nil)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(s.name)
+    }
+
+    /// 這一列現在在做什麼:自己送出中的動作優先,其次是後端說它正在連。
+    private func progressText(_ s: HubClient.Server) -> String? {
+        if let label = working[s.slug] { return label }
+        guard s.enabled, s.isChecking else { return nil }
+        return s.statusDetail.isEmpty ? "連線中…" : s.statusDetail
     }
 
     private func health(_ s: HubClient.Server) -> Health {
         guard s.enabled else { return .off }
+        if working[s.slug] != nil || s.isChecking { return .checking }
         if s.isHealthy { return .ok }
         if s.isErrored { return .down }
         return .warn
     }
 
     /// 異常時顯示錯誤原因而不是網址 —— 那才是當下需要看到的東西。
+    /// 連線中仍然顯示網址:那正是它在連的地方。
     private func detailLine(_ s: HubClient.Server) -> String {
         if s.isErrored && !s.statusDetail.isEmpty { return s.statusDetail }
         if s.transport == "stdio" { return s.command.isEmpty ? "stdio" : s.command }
@@ -368,41 +423,43 @@ private struct ServersView: View {
     }
 
     // ── 動作 ──────────────────────────────────────────────
+    // 連下游的那些(檢查、重抓、打開開關)後端會先標成 checking 再回應,所以送出之後
+    // 重新整理一次,那一列就從後端的狀態接手顯示進度;做完時後端推事件,再更新一次。
+
     private func setEnabled(_ s: HubClient.Server, _ on: Bool) {
-        run(s) { _ = try await state.client.setEnabled(s.slug, on) }
+        run(s, label: on ? "啟用中…" : "停用中…") { _ = try await state.client.setEnabled(s.slug, on) }
     }
 
     private func check(_ s: HubClient.Server) {
-        run(s) { _ = try await state.client.check(s.slug) }
+        run(s, label: "連線中…") { _ = try await state.client.check(s.slug) }
         stamp()
     }
 
     private func refresh(_ s: HubClient.Server) {
-        run(s) { _ = try await state.client.refreshServer(s.slug) }
+        run(s, label: "抓工具中…") { _ = try await state.client.refreshServer(s.slug) }
     }
 
     private func checkAll() {
-        Task { await state.checkAll(); stamp() }
+        stamp()
+        Task { await state.checkAll() }
     }
 
     private func resetOAuth(_ s: HubClient.Server) {
-        Task {
-            do {
-                try await state.client.resetOAuth(s.slug)
-                state.lastError = "已清除「\(s.name)」的授權。再按一次「OAuth 授權」會重新註冊。"
-            } catch {
-                state.lastError = error.localizedDescription
-            }
-            await state.refresh()
+        run(s, label: "清除授權中…") {
+            try await state.client.resetOAuth(s.slug)
+            state.showToast("已清除「\(s.name)」的授權,再按一次「OAuth 授權」會重新註冊")
         }
     }
 
     private func startOAuth(_ s: HubClient.Server) {
-        run(s) {
+        // 後端要先探查授權伺服器、動態註冊,可能要好幾秒
+        run(s, label: "準備授權…") {
             let start = try await state.client.startOAuth(s.slug)
-            // 授權要在瀏覽器完成 —— callback 由後端在 8765 接收
-            if let url = URL(string: start.authorizationURL) {
+            // 授權要在瀏覽器完成 —— callback 由後端接收,完成時推事件,那一列和提示會跟著動。
+            // 網址是空的:已經有有效的 token,不用到瀏覽器(後端已經連好,事件會帶結果)
+            if let url = URL(string: start.authorizationURL), !start.authorizationURL.isEmpty {
                 NSWorkspace.shared.open(url)
+                state.showToast("已在瀏覽器打開「\(s.name)」的授權頁,完成後會自動連線", kind: .info)
             }
         }
     }
@@ -410,16 +467,17 @@ private struct ServersView: View {
     private func performDelete() {
         guard let s = deleting else { return }
         deleting = nil
-        run(s) { try await state.client.deleteServer(s.slug) }
+        run(s, label: "刪除中…") { try await state.client.deleteServer(s.slug) }
     }
 
-    private func run(_ s: HubClient.Server, _ op: @escaping () async throws -> Void) {
+    private func run(_ s: HubClient.Server, label: String,
+                     _ op: @escaping () async throws -> Void) {
         Task {
-            busy = s.slug
-            defer { busy = nil }
+            working[s.slug] = label
             do { try await op() }
             catch { state.lastError = error.localizedDescription }
             await state.refresh()
+            working[s.slug] = nil
         }
     }
 }

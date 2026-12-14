@@ -82,7 +82,8 @@ enum Style {
 
 // ── 狀態 ──────────────────────────────────────────────────
 enum Health {
-    case ok, warn, down, off
+    /// checking:正在連,還不知道結果 —— 灰色,不給任何語意色(它沒壞,也還沒好)
+    case ok, warn, down, off, checking
 
     var color: Color {
         switch self {
@@ -90,6 +91,7 @@ enum Health {
         case .warn: return Palette.warn
         case .down: return Palette.down
         case .off: return Palette.off
+        case .checking: return Palette.off
         }
     }
 
@@ -119,6 +121,8 @@ struct HubRow<Trailing: View>: View {
     var dimmed: Bool = false
     /// 右側的計數。數字與單位分開 —— 中文在等寬字裡是全形,混在一起會撐出空隙。
     var count: (value: String, unit: String)?
+    /// 正在做的事(「連線中…」「刪除中…」)。有值時取代計數的位置:小轉圈 + 灰字。
+    var progress: String? = nil
     @ViewBuilder var trailing: Trailing
 
     @State private var hovering = false
@@ -141,7 +145,9 @@ struct HubRow<Trailing: View>: View {
 
             Spacer(minLength: Style.Space.section)
 
-            if let count {
+            if let progress {
+                ProgressLabel(text: progress)
+            } else if let count {
                 HStack(spacing: 3) {
                     Text(count.value)
                         .font(Style.Face.number).monospacedDigit()
@@ -163,6 +169,56 @@ struct HubRow<Trailing: View>: View {
         }
         .onHover { hovering = $0 }
         .environment(\.rowHovering, hovering)
+    }
+}
+
+/// 小轉圈 + 灰字:「連線中…」「檢查中…」。轉圈用系統最小的,字跟 meta 同級 ——
+/// 進行中是暫時的狀態,不該比列的標題搶眼。
+struct ProgressLabel: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.mini)
+            Text(text).font(Style.Face.meta).foregroundStyle(Palette.ink3)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(text)
+    }
+}
+
+extension View {
+    /// 進行中在按鈕左邊放一個小轉圈。
+    ///
+    /// 不能放進按鈕的 label:macOS 的系統按鈕(bordered / borderedProminent)只畫得出
+    /// label 裡的字和圖示,ProgressView 會被丟掉;停用的按鈕也一樣。所以放在按鈕外面。
+    func busySpinner(_ isBusy: Bool) -> some View {
+        HStack(spacing: 7) {
+            if isBusy {
+                ProgressView().controlSize(.small)
+                    .accessibilityHidden(true)   // 按鈕的字已經寫了「…中」
+            }
+            self
+        }
+    }
+}
+
+/// 列上直接看得到的小按鈕(連不上那一列的「編輯」「重新檢查」)。
+/// 淡底細框、跟字同色 —— 它是修復的入口,不是主要動作,不該用強調色搶走注意力。
+struct InlineButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Palette.ink)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 22)
+            .background(shape.fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0.06)))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.18)))
+            .contentShape(shape)
+            .opacity(isEnabled ? 1 : 0.35)
     }
 }
 
@@ -276,6 +332,48 @@ struct AlertLine: View {
         case .success: return Palette.ok
         case .info: return Palette.ink2
         }
+    }
+}
+
+/// 底部短提示的內容。id 讓同一句話連續出現兩次時也會重新計時、重新出現。
+struct ToastMessage: Identifiable, Equatable {
+    enum Kind { case done, info }
+
+    let id = UUID()
+    let text: String
+    var kind: Kind = .done
+}
+
+/// 安靜的短提示:做完一件不用處理的事時告訴你結果,幾秒後自己消失,點一下就關。
+///
+/// 單色:字的顏色、細框、淡淡的陰影。成功也不用綠色 —— 綠色是列上狀態條的語言,
+/// 提示只是一句話,不是狀態。
+struct ToastView: View {
+    let message: ToastMessage
+    var onDismiss: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        HStack(spacing: 7) {
+            Image(systemName: message.kind == .done ? "checkmark" : "arrow.up.forward.app")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Palette.ink2)
+                .accessibilityHidden(true)
+            Text(message.text)
+                .font(.system(size: 12.5))
+                .foregroundStyle(Palette.ink)
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(shape.fill(Palette.surface))
+        .overlay(shape.strokeBorder(Palette.line))
+        .shadow(color: .black.opacity(0.10), radius: 8, y: 2)
+        .contentShape(shape)
+        .onTapGesture(perform: onDismiss)
+        .help("按一下關掉")
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isStaticText)
     }
 }
 

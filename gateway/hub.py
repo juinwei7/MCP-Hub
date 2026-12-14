@@ -12,11 +12,15 @@ Hub 的下游連線層 —— Hub 當 MCP *client* 去連遠端/本機的 MCP se
 
 import os
 import json
+import asyncio
 from contextlib import asynccontextmanager
 
+import httpx
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.client.stdio import stdio_client, StdioServerParameters
 from mcp.client.session import ClientSession
+
+from gateway.config import PROBE_TIMEOUT
 
 
 def headers_for(server):
@@ -94,10 +98,31 @@ def exception_details(err):
     if nested:
         parts = [exception_details(child) for child in nested]
         return " | ".join(dict.fromkeys(part for part in parts if part))
+    # HTTP 錯誤的 str() 是「Client error '401 Unauthorized' for url '…' For more
+    # information check: https://developer.mozilla.org/…」—— 一大串,真正有用的只有
+    # 那個數字。列上只放得下一行,所以直接講那個數字代表什麼。
+    if isinstance(err, httpx.HTTPStatusError):
+        return _http_hint(err.response.status_code)
     # 有些例外的 str() 是空的 —— 逾時(TimeoutError)就是,而逾時偏偏是最常見的
     # 一種失敗。空字串會一路傳到呼叫記錄跟 AI 看到的訊息,變成「呼叫下游失敗:」
     # 這種什麼都沒說的句子,所以至少把類別名稱補上。
     return str(err) or _friendly(err)
+
+
+_HTTP_HINTS = {
+    401: "401 未授權:金鑰不對或沒有給",
+    403: "403 沒有權限:這把金鑰不能用這台下游",
+    404: "404 找不到:網址可能打錯了",
+    405: "405 這個網址不收 MCP 請求:網址可能打錯了",
+}
+
+
+def _http_hint(code):
+    if code in _HTTP_HINTS:
+        return _HTTP_HINTS[code]
+    if code >= 500:
+        return f"{code} 下游自己出錯了"
+    return f"HTTP {code}"
 
 
 _FRIENDLY = {
@@ -114,10 +139,47 @@ def _friendly(err):
     return _FRIENDLY.get(name, name)
 
 
-async def check_server(server):
-    """健康檢查:回傳 (status, detail, tools_or_None)。"""
+async def check_server(server, timeout=None):
+    """
+    連一次下游、抓工具:回傳 (status, detail, tools_or_None)。
+
+    全程有上限(預設 PROBE_TIMEOUT)。畫面上那一列在結果出來前一直寫著「連線中…」,
+    背景健康檢查也是一台接一台等 —— 沒有上限的話,一台「連得上但不回應」的下游
+    可以讓那一列轉五分鐘(SDK 的 SSE 讀取逾時),也讓整圈健康檢查停在它身上。
+    """
     try:
-        tools = await fetch_tools(server)
+        tools = await _within(fetch_tools(server), PROBE_TIMEOUT if timeout is None else timeout)
         return "ok", f"{len(tools)} 個工具", tools
     except Exception as e:
         return "error", (exception_details(e) or str(e))[:200], None
+
+
+_CLEANUP_GRACE = 2   # 逾時後給連線收攤(關 socket、結束 stdio 子程序)的時間
+
+
+async def _within(coro, seconds):
+    """
+    最多等 seconds 秒,超過就取消並丟 TimeoutError。
+
+    連線放在**自己的 task** 裡跑,不在呼叫者的 task 裡用 wait_for 取消:MCP 的連線
+    內部是 anyio 的 task group,cancel scope 要在同一個 task 裡進出(pool.py 的教訓一)。
+    取消之後只再給它一點時間收攤,收不完也不等 —— 呼叫者要的是準時的答案。
+    """
+    task = asyncio.ensure_future(coro)
+    task.add_done_callback(_consume)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+    except asyncio.CancelledError:
+        task.cancel()   # 呼叫者被取消(例如同一台下游有更新的檢查),連線也不用做了
+        raise
+    if task in done:
+        return task.result()
+    task.cancel()
+    await asyncio.wait({task}, timeout=_CLEANUP_GRACE)
+    raise TimeoutError(f"下游 {seconds:g} 秒內沒有回應")
+
+
+def _consume(task):
+    """被丟下的 task 結束時把例外取走,不然 asyncio 會印「exception was never retrieved」。"""
+    if not task.cancelled():
+        task.exception()
