@@ -25,6 +25,7 @@ public sealed class BackendSupervisor : IDisposable
     private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(20);
 
     private readonly JobObject _job = new();
+    private readonly OutputTail _output = new(20);
     private readonly object _lock = new();
     private Process? _process;
     private int _restartAttempts;
@@ -155,6 +156,11 @@ public sealed class BackendSupervisor : IDisposable
         // 立刻納入 Job:父程序此後不論怎麼結束,系統都會連帶收掉它
         _job.Assign(proc.Handle);
 
+        // 輸出一定要有人讀。導向了卻不讀,管線的緩衝區(幾 KB)一滿,後端寫下一行記錄
+        // 時就整個停住 —— uvicorn 每個請求都寫一行,app 一有事件就重新整理,幾分鐘內
+        // 整個 Hub 就不再回應任何請求(連 /health 都不回),而且沒有任何錯誤訊息。
+        Drain(proc, _output);
+
         proc.EnableRaisingEvents = true;
         proc.Exited += (_, _) => HandleExit();
 
@@ -181,7 +187,7 @@ public sealed class BackendSupervisor : IDisposable
             }
             Thread.Sleep(250);
         }
-        Fail("後端啟動逾時(20 秒內沒有回應 /health)。");
+        Fail($"後端啟動逾時(20 秒內沒有回應 /health)。{_output.Note()}");
         Stop();
     }
 
@@ -200,6 +206,18 @@ public sealed class BackendSupervisor : IDisposable
         }
     }
 
+    /// <summary>
+    /// 把子程序的 stdout / stderr 一直讀掉,最後幾行留在 tail 裡(啟動失敗時拿來說原因)。
+    /// 獨立出來是為了能測:沒有人讀的話,寫多了子程序就會卡住。
+    /// </summary>
+    public static void Drain(Process proc, OutputTail tail)
+    {
+        proc.OutputDataReceived += (_, e) => tail.Add(e.Data);
+        proc.ErrorDataReceived += (_, e) => tail.Add(e.Data);
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+    }
+
     // ── 結束與重啟 ────────────────────────────────────────
 
     private void HandleExit()
@@ -213,7 +231,7 @@ public sealed class BackendSupervisor : IDisposable
             _restartAttempts++;
             if (_restartAttempts > MaxRestarts)
             {
-                Fail($"後端連續 {MaxRestarts} 次異常結束,已停止重試。");
+                Fail($"後端連續 {MaxRestarts} 次異常結束,已停止重試。{_output.Note()}");
                 return;
             }
             // 退避,避免壞掉的後端被無限快速重啟
@@ -361,5 +379,37 @@ public sealed class BackendSupervisor : IDisposable
         if (Current == next) return;
         Current = next;
         StateChanged?.Invoke(next);
+    }
+}
+
+/// <summary>子程序輸出的最後幾行。後端起不來時,原因多半就在最後那幾行(匯入失敗、port 被佔)。</summary>
+public sealed class OutputTail
+{
+    private readonly int _capacity;
+    private readonly Queue<string> _lines = new();
+    private readonly object _lock = new();
+
+    public OutputTail(int capacity) => _capacity = capacity;
+
+    public void Add(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        lock (_lock)
+        {
+            _lines.Enqueue(line);
+            while (_lines.Count > _capacity) _lines.Dequeue();
+        }
+    }
+
+    public IReadOnlyList<string> Lines
+    {
+        get { lock (_lock) return _lines.ToArray(); }
+    }
+
+    /// <summary>接在失敗訊息後面的一段:最後三行輸出。沒有輸出就是空字串。</summary>
+    public string Note()
+    {
+        var last = Lines.TakeLast(3).ToArray();
+        return last.Length == 0 ? "" : "\n最後的輸出:\n" + string.Join("\n", last);
     }
 }
