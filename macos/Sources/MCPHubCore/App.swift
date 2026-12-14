@@ -271,7 +271,28 @@ public func runApp() {
         let app = NSApplication.shared
         app.delegate = delegate
         app.setActivationPolicy(.accessory)   // 選單列 app,不佔 Dock
+        app.mainMenu = makeMainMenu()
         objc_setAssociatedObject(app, "mcphub.delegate", delegate, .OBJC_ASSOCIATION_RETAIN)
         app.run()
     }
+}
+
+/// 選單列 app 沒有主選單,⌘V、⌘C、⌘A 這些快捷鍵沒有選單項目可以接,輸入框(含 token 的 SecureField)貼不上。
+/// accessory 政策下這個選單不會出現在選單列,只負責把快捷鍵送給正在輸入的欄位。
+@MainActor
+func makeMainMenu() -> NSMenu {
+    let main = NSMenu()
+    main.addItem(NSMenuItem())   // 第一個項目會被當成 app 選單,留空
+    let edit = NSMenu(title: "編輯")
+    edit.addItem(withTitle: "還原", action: Selector(("undo:")), keyEquivalent: "z")
+    edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z").keyEquivalentModifierMask = [.command, .shift]
+    edit.addItem(.separator())
+    edit.addItem(withTitle: "剪下", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "拷貝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "貼上", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "全選", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let editItem = NSMenuItem()
+    editItem.submenu = edit
+    main.addItem(editItem)
+    return main
 }
